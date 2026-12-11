@@ -12,7 +12,7 @@ from edupage_api.exceptions import BadCredentialsException, CaptchaException
 TIMEZONE_NAME = os.getenv("TIMEZONE", "Europe/Prague")
 API_TOKEN = os.getenv("API_TOKEN", "")
 PORT = int(os.getenv("PORT", "10000"))
-CACHE_TTL_SEC = 180
+CACHE_TTL_SEC = 30
 
 CACHE = {}
 CACHE_LOCK = asyncio.Lock()
@@ -57,41 +57,54 @@ def _fmt_hm(t: time | None) -> str:
     return f"{t.hour:02d}:{t.minute:02d}"
 
 
+def _extract_attr_list_or_obj(obj, attr_names: list[str]) -> str:
+    for name in attr_names:
+        val = getattr(obj, name, None)
+        if val is None:
+            continue
+        if isinstance(val, (list, tuple, set)):
+            parts = []
+            for item in val:
+                if item is None:
+                    continue
+                item_name = getattr(item, "name", None) or getattr(item, "short_name", None) or str(item)
+                item_str = str(item_name).strip()
+                if item_str and item_str not in parts:
+                    parts.append(item_str)
+            if parts:
+                return ", ".join(parts)
+        else:
+            item_name = getattr(val, "name", None) or getattr(val, "short_name", None) or str(val)
+            item_str = str(item_name).strip()
+            if item_str:
+                return item_str
+    return ""
+
+
 def _lesson_to_dict(lesson, tz: ZoneInfo) -> dict:
-    subj_obj = getattr(lesson, "subject", None)
-    subject = (
-        getattr(subj_obj, "name", None)
-        or getattr(lesson, "subject_name", None)
-        or (str(subj_obj) if subj_obj is not None else "")
+    subject = _extract_attr_list_or_obj(lesson, ["subject", "subject_name", "name"])
+    room = _extract_attr_list_or_obj(lesson, ["room", "rooms", "classroom", "room_name"])
+    teacher = _extract_attr_list_or_obj(lesson, ["teacher", "teachers", "teacher_name"])
+    class_name = _extract_attr_list_or_obj(lesson, ["classes", "class_name", "division", "group"])
+
+    start_t = _extract_time_obj(
+        getattr(lesson, "start_time", None) or getattr(lesson, "start", None),
+        tz,
+    )
+    end_t = _extract_time_obj(
+        getattr(lesson, "end_time", None) or getattr(lesson, "end", None),
+        tz,
     )
 
-    room_obj = getattr(lesson, "room", None)
-    if isinstance(room_obj, (list, tuple)):
-        room = ", ".join(str(getattr(r, "name", r)) for r in room_obj if r)
-    else:
-        room = (
-            getattr(room_obj, "name", None)
-            or getattr(lesson, "room_name", None)
-            or (str(room_obj) if room_obj is not None else "")
-        )
-
-    teacher_obj = getattr(lesson, "teacher", None)
-    if isinstance(teacher_obj, (list, tuple)):
-        teacher = ", ".join(str(getattr(tr, "name", tr)) for tr in teacher_obj if tr)
-    else:
-        teacher = (
-            getattr(teacher_obj, "name", None)
-            or getattr(lesson, "teacher_name", None)
-            or (str(teacher_obj) if teacher_obj is not None else "")
-        )
-
-    start_t = _extract_time_obj(getattr(lesson, "start_time", None) or getattr(lesson, "start", None), tz)
-    end_t = _extract_time_obj(getattr(lesson, "end_time", None) or getattr(lesson, "end", None), tz)
+    period_val = getattr(lesson, "period", None) or getattr(lesson, "lesson_number", None)
+    period_str = str(period_val).strip() if period_val is not None else ""
 
     return {
-        "subject": str(subject).strip(),
-        "room": str(room).strip(),
-        "teacher": str(teacher).strip(),
+        "subject": subject,
+        "room": room,
+        "teacher": teacher,
+        "class": class_name,
+        "period": period_str,
         "start": _fmt_hm(start_t),
         "end": _fmt_hm(end_t),
     }
@@ -120,8 +133,14 @@ def _fetch_timetable_for_date(edupage: Edupage, target_date, tz: ZoneInfo):
         subj = getattr(lesson, "subject", None)
         if subj is None:
             continue
-        start_t = _extract_time_obj(getattr(lesson, "start_time", None) or getattr(lesson, "start", None), tz)
-        end_t = _extract_time_obj(getattr(lesson, "end_time", None) or getattr(lesson, "end", None), tz)
+        start_t = _extract_time_obj(
+            getattr(lesson, "start_time", None) or getattr(lesson, "start", None),
+            tz,
+        )
+        end_t = _extract_time_obj(
+            getattr(lesson, "end_time", None) or getattr(lesson, "end", None),
+            tz,
+        )
         if start_t is None and end_t is None:
             continue
         items.append((start_t or time(0, 0), end_t or time(23, 59), lesson))
@@ -154,7 +173,6 @@ def _fetch_edupage_lessons_sync(subdomain: str, username: str, password: str) ->
             next_lesson = lesson
             break
 
-    # Если сегодня уроков больше нет (или сейчас не учебное время), ищем первый урок на завтра и ближайших днях
     if not current_lesson and not next_lesson:
         for offset in range(1, 5):
             next_date = today_date + timedelta(days=offset)
@@ -196,6 +214,7 @@ async def handle_edupage_next(request: web.Request) -> web.Response:
     subdomain = (request.query.get("subdomain") or "").strip()
     username = (request.query.get("username") or "").strip()
     password = request.query.get("password") or ""
+    no_cache = request.query.get("nocache") in ("1", "true", "yes")
 
     if request.can_read_body:
         try:
@@ -204,6 +223,8 @@ async def handle_edupage_next(request: web.Request) -> web.Response:
                 subdomain = str(body.get("subdomain") or subdomain).strip()
                 username = str(body.get("username") or username).strip()
                 password = str(body.get("password") or password)
+                if body.get("nocache"):
+                    no_cache = True
         except Exception:
             pass
 
@@ -213,10 +234,11 @@ async def handle_edupage_next(request: web.Request) -> web.Response:
     cache_key = hashlib.sha256(f"{subdomain}:{username}:{password}".encode("utf-8")).hexdigest()
     now_ts = time_mod.time()
 
-    async with CACHE_LOCK:
-        cached = CACHE.get(cache_key)
-        if cached and (now_ts - cached["ts"]) < CACHE_TTL_SEC:
-            return web.json_response(cached["data"])
+    if not no_cache:
+        async with CACHE_LOCK:
+            cached = CACHE.get(cache_key)
+            if cached and (now_ts - cached["ts"]) < CACHE_TTL_SEC:
+                return web.json_response(cached["data"])
 
     try:
         data = await asyncio.to_thread(_fetch_edupage_lessons_sync, subdomain, username, password)
