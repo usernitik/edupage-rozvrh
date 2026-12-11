@@ -81,11 +81,18 @@ def _extract_attr_list_or_obj(obj, attr_names: list[str]) -> str:
     return ""
 
 
+def _extract_title(lesson) -> str:
+    subj = _extract_attr_list_or_obj(lesson, ["subject", "subject_name"])
+    extra = _extract_attr_list_or_obj(lesson, ["title", "name", "event_name", "text", "header", "info"])
+    if subj and extra and extra.lower() not in subj.lower():
+        return f"{subj}: {extra}"
+    return subj or extra
+
+
 def _lesson_to_dict(lesson, tz: ZoneInfo) -> dict:
-    subject = _extract_attr_list_or_obj(lesson, ["subject", "subject_name", "name"])
+    subject = _extract_title(lesson)
     room = _extract_attr_list_or_obj(lesson, ["room", "rooms", "classroom", "room_name"])
     teacher = _extract_attr_list_or_obj(lesson, ["teacher", "teachers", "teacher_name"])
-    class_name = _extract_attr_list_or_obj(lesson, ["classes", "class_name", "division", "group"])
 
     start_t = _extract_time_obj(
         getattr(lesson, "start_time", None) or getattr(lesson, "start", None),
@@ -103,7 +110,6 @@ def _lesson_to_dict(lesson, tz: ZoneInfo) -> dict:
         "subject": subject,
         "room": room,
         "teacher": teacher,
-        "class": class_name,
         "period": period_str,
         "start": _fmt_hm(start_t),
         "end": _fmt_hm(end_t),
@@ -130,9 +136,7 @@ def _fetch_timetable_for_date(edupage: Edupage, target_date, tz: ZoneInfo):
 
     items = []
     for lesson in timetable:
-        subj = getattr(lesson, "subject", None)
-        if subj is None:
-            continue
+        title = _extract_title(lesson)
         start_t = _extract_time_obj(
             getattr(lesson, "start_time", None) or getattr(lesson, "start", None),
             tz,
@@ -141,7 +145,7 @@ def _fetch_timetable_for_date(edupage: Edupage, target_date, tz: ZoneInfo):
             getattr(lesson, "end_time", None) or getattr(lesson, "end", None),
             tz,
         )
-        if start_t is None and end_t is None:
+        if not title or (start_t is None and end_t is None):
             continue
         items.append((start_t or time(0, 0), end_t or time(23, 59), lesson))
 
